@@ -77,9 +77,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	writeText(w, http.StatusOK)
 	fmt.Fprintln(w, "欢迎你！木小犀同学！")
-	fmt.Fprintf(w, "这是你的木犀通行证：%s，记得配合Bearer使用\n", token)
+	fmt.Fprintf(w, "这是你的木犀通行证：Bearer %s\n", token)
 	fmt.Fprintln(w, "要领取公司apikey，请前往/apikey")
-	fmt.Fprintln(w, "请求头示例：Authorization: Bearer <通行证>")
+	fmt.Fprintln(w, "请求头示例：Authorization: <你的木犀通行证>")
 }
 
 // handleAPIKey 返回 apikey 的当前状态。
@@ -126,6 +126,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden,
 			"403 权限不足：查看审计日志需要 audit:read 权限",
 			"请先提交提权工单：POST /ticket（multipart/form-data）",
+			"提交工单的相关标准请参考《择木而犀员工手册——工单篇》",
 			"工单提交成功后会返回一个领取提权密钥的地址")
 		return
 	}
@@ -294,7 +295,7 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	writeText(w, http.StatusCreated)
 	fmt.Fprintln(w, "工单提交成功，主管已审批")
 	fmt.Fprintf(w, "工单号：%s\n", ticketID)
-	fmt.Fprintf(w, "请携带你的木犀通行证访问：GET %s\n", elevationURL)
+	fmt.Fprintf(w, "要领取提权密钥，请携带你的木犀通行证访问：GET %s\n", elevationURL)
 }
 
 // handleTicketSub 处理 /ticket/{id}/elevation。
