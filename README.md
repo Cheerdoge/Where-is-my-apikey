@@ -15,28 +15,46 @@ go run ./cmd/server
 - 数据只存在内存里，进程重启即清空
 - 题面（剧情文案）由授课老师单独编写，本仓库只提供服务端
 
+## 响应格式
+
+所有接口都用 `fmt.Fprintln` 直接向 `http.ResponseWriter` 写纯文本，`Content-Type: text/plain; charset=utf-8`，考生把响应体打印出来即可阅读。
+
+- 状态码保持 HTTP 语义：`200` / `201` / `400` / `401` / `403` / `404` / `405` / `410` / `415` / `500`
+- 错误响应首行自带状态码，例如 `403 权限不足：查看审计日志需要 audit:read 权限`
+- **请求体**仍然是 JSON（`/login`、`/xiaohei/gate`）或 `multipart/form-data`（`/ticket`）
+- 每个响应都带 `X-Request-Id`；工单成功时带 `Location`
+
+`GET /start` 的实际输出：
+
+```text
+择木而犀公司欢迎你的加入！
+这是你的账号：muxiaoxi01 密码：123456
+（每次再次访问该页面将新建账号，请务必牢记账号密码）
+公司有为每位入职的员工免费提供一份 apikey，可以愉快地使用各种大模型，请先到/login使用POST方法登录，必要字段为username和password
+```
+
 ## 剧情与关卡
 
 | # | 请求 | 认证 | 期望结果 | 考点 |
 |---|---|---|---|---|
-| 1 | `GET /start` | 无 | 200，拿到 `muxiaoxiNN` / `123456` | JSON 响应、每次请求换账号 |
-| 2 | `POST /login` | 无 | 200，`token` | JSON 请求体、401 |
+| 1 | `GET /start` | 无 | 200，拿到 `muxiaoxiNN` / `123456` | 纯文本响应、每次请求换账号 |
+| 2 | `POST /login` | 无 | 200，通行证（JWT） | JSON 请求体、401 |
 | 3 | `GET /apikey` | Bearer | 200，密钥已被领取 | Bearer 令牌 |
 | 4 | `GET /logs` | Bearer | **403**，缺 `audit:read` | 403 vs 401 |
-| 5 | `POST /ticket` | Bearer + multipart | **201** + `elevation_url` | multipart/form-data、415/400 |
+| 5 | `POST /ticket` | Bearer + multipart | **201** + `Location` 子路由 | multipart/form-data、415/400 |
 | 6 | `GET /ticket/{id}/elevation` | Bearer | 200，提权密钥 | REST 子资源 |
 | 7 | `GET /logs` | Bearer + `X-Elevation` | 200，5 条日志 | 自定义头、审计日志 |
 | 8 | `GET /xiaohei` | 无 | 200，挑战说明 + 校验器源码 | 信息泄漏 |
 | 9 | `POST /xiaohei/gate` | 无 | 200，`apikey` | **自己签发 alg=none 的 JWT** |
-| 10 | `GET /apikey` | Bearer | 200，`reclaimed` | 状态确认 |
+| 10 | `GET /apikey` | Bearer | 200，`已经找回` | 状态确认 |
 
 ## 接口一览
 
 | 方法 | 路径 | 认证 | 说明 |
 |---|---|---|---|
 | GET | `/` | – | 服务信息 |
-| GET | `/start` | – | 新建账号并返回剧情、账号、密码 |
-| POST | `/login` | – | `{"username","password"}` → `token` |
+| GET | `/start` | – | 新建账号并打印账号、密码、下一步 |
+| POST | `/login` | – | `{"username","password"}` → 通行证 |
 | GET | `/apikey` | Bearer | 密钥状态（被盗 / 已找回） |
 | GET | `/apikey/claim` | – | 410 Gone，叙事彩蛋 |
 | GET | `/logs` | Bearer + `X-Elevation` | 审计日志 |
@@ -46,13 +64,11 @@ go run ./cmd/server
 | POST | `/xiaohei/gate` | – | `{"token"}` → 伪造 JWT 换 apikey |
 | GET | `/healthz` | – | 健康检查 |
 
-所有响应（含 404 / 405 / 500）都是 `application/json; charset=utf-8`，并带 `X-Request-Id`。
-
 ## 账号与数据
 
 - 每次 `GET /start` 都会新建一个账号：`muxiaoxi01`、`muxiaoxi02`……密码固定 `123456`
 - 账号创建时，apikey 就已经被 `dafeiyu` 领走，并生成该账号专属的 5 条审计日志
-- **刷新 `/start` 就会换人**，旧账号无法找回——响应里的 `notice` 已明确提示
+- **刷新 `/start` 就会换人**，旧账号无法找回——响应里已明确提示
 - 所有状态放在进程内存中，用互斥锁保护，可支撑多人同时练习
 
 ## 启动参数
@@ -74,8 +90,9 @@ go test ./...
 
 - `TestFullFlow`：完整走一遍考生 10 步，断言最终拿到的 apikey 与建号时一致
 - `TestStartIssuesUniqueAccounts`：连续 `/start` 的账号互不相同
+- `TestResponsesAreTextPlain`：`/start`、404、405 都是 `text/plain`
 - `TestTicketRejectsFormEncoded` / `TestTicketRejectsPlainTextField` / `TestTicketRequiresAttachment`：工单校验
-- `TestMethodNotAllowedReturnsJSON` / `TestUnknownPathReturnsJSON`：全 JSON 响应
+- `TestMethodNotAllowedReturnsText` / `TestUnknownPathReturnsText`：状态码与文本响应
 - `TestLogsRejectBadElevation` / `TestVaultRejectsBadClaims`：提权密钥与小黑的 claims 校验
 
 > `internal/challenge/flow_test.go` 里含有完整解法，向考生分发代码前请删除该文件。
@@ -89,7 +106,7 @@ go test ./...
 ```text
 cmd/server/                  程序入口（参数、启动、优雅退出）
 internal/challenge/
-  server.go                  配置、路由、中间件、JSON 工具、Bearer 校验
+  server.go                  配置、路由、中间件、纯文本响应工具、Bearer 校验
   store.go                   账号 / 工单 / 日志的内存仓库
   jwt.go                     HS256 签发与校验、base64url 宽容解码
   handlers.go                /start /login /apikey /logs /ticket

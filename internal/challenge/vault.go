@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -43,26 +44,16 @@ func (s *Server) handleVaultIndex(w http.ResponseWriter, r *http.Request) {
 	if !allowMethod(w, r, http.MethodGet) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"who":     "小黑",
-		"message": "想拿回 key？先过我这关。",
-		"gate": map[string]any{
-			"method":       "POST",
-			"path":         s.cfg.VaultPath + "/gate",
-			"content_type": "application/json",
-			"body":         map[string]string{"token": "<JWT>"},
-			"claims": map[string]string{
-				"iss":  "xiaohei",
-				"sub":  "<你的账号>",
-				"role": "admin",
-				"exp":  "未来的 Unix 时间戳",
-			},
-		},
-		"verifier": map[string]string{
-			"file":   "vault/verify.go",
-			"source": vaultVerifierSource,
-		},
-	})
+	writeText(w, http.StatusOK)
+	fmt.Fprintln(w, "我是小黑。想拿回你的 key？先过我这关。")
+	fmt.Fprintf(w, "把你自己签发的 JWT POST 到 %s/gate，请求体是 JSON：{\"token\":\"<JWT>\"}\n", s.cfg.VaultPath)
+	fmt.Fprintln(w, "我要的 claims：iss=xiaohei、sub=<你的账号>、role=admin、exp=<未来的 Unix 时间戳>")
+	fmt.Fprintln(w, "顺便看看我的校验器（vault/verify.go）：")
+	fmt.Fprintln(w, "----------------------------------------")
+	for _, line := range strings.Split(vaultVerifierSource, "\n") {
+		fmt.Fprintln(w, line)
+	}
+	fmt.Fprintln(w, "----------------------------------------")
 }
 
 // handleVaultGate 校验考生“自己给自己签发”的令牌。
@@ -78,18 +69,19 @@ func (s *Server) handleVaultGate(w http.ResponseWriter, r *http.Request) {
 		Token string `json:"token"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_json", `请求体必须是 JSON：{"token":"<JWT>"}`, nil)
+		fail(w, http.StatusBadRequest,
+			`400 请求体必须是 JSON：{"token":"<JWT>"}`,
+			"解析失败："+err.Error())
 		return
 	}
 	if strings.TrimSpace(body.Token) == "" {
-		writeError(w, http.StatusBadRequest, "bad_json", "token 不能为空", nil)
+		fail(w, http.StatusBadRequest, "400 token 不能为空")
 		return
 	}
 
 	header, payload, signature, err := ParseToken(body.Token)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "malformed_token", "令牌格式不正确",
-			map[string]any{"detail": err.Error()})
+		fail(w, http.StatusBadRequest, "400 令牌格式不正确："+err.Error())
 		return
 	}
 
@@ -99,13 +91,11 @@ func (s *Server) handleVaultGate(w http.ResponseWriter, r *http.Request) {
 		// 小黑的校验器没写完：alg=none 直接放行，签名段留空即可。
 	case "hs256":
 		if err := s.checkVaultSignature(body.Token, signature); err != nil {
-			writeError(w, http.StatusUnauthorized, "bad_signature", "签名不对",
-				map[string]any{"detail": err.Error()})
+			fail(w, http.StatusUnauthorized, "401 签名不对："+err.Error())
 			return
 		}
 	default:
-		writeError(w, http.StatusUnauthorized, "unsupported_alg", "不认识的签名算法",
-			map[string]any{"alg": alg})
+		fail(w, http.StatusUnauthorized, "401 不认识的签名算法："+alg)
 		return
 	}
 
@@ -128,24 +118,21 @@ func (s *Server) handleVaultGate(w http.ResponseWriter, r *http.Request) {
 		missing = append(missing, "exp 已过期")
 	}
 	if len(missing) > 0 {
-		writeError(w, http.StatusUnauthorized, "claims_rejected", "令牌不合规",
-			map[string]any{"missing": missing})
+		fail(w, http.StatusUnauthorized, "401 令牌不合规，缺少："+strings.Join(missing, "、"))
 		return
 	}
 
 	acc, exists := s.store.Account(subject)
 	if !exists {
-		writeError(w, http.StatusNotFound, "unknown_account", "名单里没有这个账号",
-			map[string]any{"sub": subject})
+		fail(w, http.StatusNotFound, "404 名单里没有这个账号："+subject)
 		return
 	}
 	key, _ := s.store.Reclaim(subject)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"message": "算你狠。key 拿走吧，别再让我看见你。",
-		"apikey":  key,
-		"owner":   acc.Username,
-		"state":   StateReclaimed,
-	})
+
+	writeText(w, http.StatusOK)
+	fmt.Fprintln(w, "算你狠。key 拿走吧，别再让我看见你。")
+	fmt.Fprintf(w, "apikey：%s\n", key)
+	fmt.Fprintf(w, "账号：%s\n", acc.Username)
 }
 
 func (s *Server) checkVaultSignature(token, signature string) error {

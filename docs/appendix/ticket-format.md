@@ -2,12 +2,14 @@
 
 `POST /ticket` 只接受 `multipart/form-data`，必须是真正的多部分表单，不能用 `application/x-www-form-urlencoded`，也不能把附件塞进普通文本字段。
 
+接口返回的都是**纯文本**，直接打印响应体即可。
+
 ## 请求头
 
 ```http
 POST /ticket HTTP/1.1
 Host: 127.0.0.1:8080
-Authorization: Bearer <登录拿到的 token>
+Authorization: Bearer <登录拿到的通行证>
 Content-Type: multipart/form-data; boundary=<随机 boundary>
 Content-Length: <自动计算>
 ```
@@ -84,31 +86,26 @@ resp, err := http.DefaultClient.Do(req)
 ```http
 HTTP/1.1 201 Created
 Location: /ticket/T-5b1c9e/elevation
-Content-Type: application/json; charset=utf-8
+Content-Type: text/plain; charset=utf-8
 
-{
-  "message": "工单提交成功，主管已审批",
-  "ticket_id": "T-5b1c9e",
-  "elevation_url": "/ticket/T-5b1c9e/elevation"
-}
+工单提交成功，主管已审批
+工单号：T-5b1c9e
+请携带你的 Bearer 通行证访问：GET /ticket/T-5b1c9e/elevation
 ```
 
-拿到 `elevation_url` 后，**仍然带上同一个 Bearer 令牌**再发一次 GET，即可领取提权密钥：
+拿到子路由后，**仍然带上同一个木犀通行证**再发一次 GET，即可领取提权密钥：
 
-```json
-{
-  "message": "提权成功，请在请求头 X-Elevation 中携带该密钥访问 /logs",
-  "elevation": "eyJhbGciOiJIUzI1NiIs...",
-  "header": "X-Elevation",
-  "scope": ["audit:read"],
-  "expires_in": 1800
-}
+```text
+提权成功！
+提权密钥：eyJhbGciOiJIUzI1NiIs...
+请在请求头 X-Elevation 中携带该密钥访问 /logs（不要加 Bearer 前缀）
+有效期：1800 秒
 ```
 
 之后访问 `GET /logs` 时要带两个头：
 
 ```http
-Authorization: Bearer <员工令牌>
+Authorization: Bearer <员工通行证>
 X-Elevation: <提权密钥>
 ```
 
@@ -116,14 +113,24 @@ X-Elevation: <提权密钥>
 
 ## 常见错误对照
 
-| 状态码 | 响应里的线索 | 原因 |
+| 状态码 | 响应首行 | 原因 |
 |---|---|---|
-| 401 | `unauthorized` | 没带 `Authorization`，或令牌过期 |
-| 415 | `got: application/x-www-form-urlencoded` | Content-Type 不是 multipart |
-| 400 | `fields.attachment: 缺少文件部分` | 没有 `attachment` 文件字段 |
-| 400 | `fields.attachment: 必须以文件（file part）提交` | 用 `WriteField` 传了附件 |
-| 400 | `fields.scope` | `scope` 不是 `audit:read` |
-| 400 | `fields.reason` | 理由少于 10 个字符 |
-| 400 | `fields.title` | 标题长度不在 4~60 之间 |
-| 404 | `not_found` | 工单编号不存在 |
-| 403 | `这不是你的工单` | 用了别人的 `elevation_url` |
+| 401 | `401 缺少 Authorization 请求头` | 没带令牌，或令牌过期 |
+| 415 | `415 工单必须使用 multipart/form-data 提交` | Content-Type 不是 multipart |
+| 400 | `400 工单格式错误，请重新提交` | 见下面逐字段的 `- 字段：原因` |
+| 400 | `- attachment：缺少文件部分（file part，需要 filename）` | 没有 `attachment` 文件字段 |
+| 400 | `- attachment：attachment 必须以文件（file part）提交` | 用 `WriteField` 传了附件 |
+| 400 | `- scope：scope 必须为 audit:read` | `scope` 值不对 |
+| 400 | `- reason：reason 长度需在 10~500 个字符之间` | 理由太短或太长 |
+| 400 | `- title：title 长度需在 4~60 个字符之间` | 标题太短或太长 |
+| 404 | `404 工单不存在：T-xxxxxx` | 工单编号不存在 |
+| 403 | `403 这不是你的工单` | 用了别人的 `elevation_url` |
+
+一次失败的完整响应示例：
+
+```text
+400 工单格式错误，请重新提交
+- title：缺少 title
+- attachment：attachment 必须以文件（file part）提交，不能是普通文本字段
+请按照《工单格式说明》修改后重新提交
+```

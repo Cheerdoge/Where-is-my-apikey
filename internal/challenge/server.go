@@ -3,7 +3,6 @@ package challenge
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"log"
 	"mime"
@@ -11,12 +10,6 @@ import (
 	"strings"
 	"time"
 )
-
-// storyText 是 /start 返回的剧情。
-const storyText = `你叫木小犀，刚通过择木而犀的后端面试。
-公司有个福利：为每位入职的员工提供一份 apikey，可以愉快地使用各种大模型。
-然而，就在你准备领取属于自己的 apikey 时，落选的小黑教唆大肥鱼，从公司系统里偷走了你的 apikey。
-用你掌握的 HTTP 知识，把 apikey 夺回来。`
 
 // Config 是挑战服务的运行参数。
 type Config struct {
@@ -122,8 +115,9 @@ func (s *Server) Handler() http.Handler {
 			if recovered := recover(); recovered != nil {
 				log.Printf("[panic] rid=%s %v", requestID, recovered)
 				if recorder.status == 0 {
-					writeError(recorder, http.StatusInternalServerError, "internal", "服务内部错误，请稍后重试",
-						map[string]any{"request_id": requestID})
+					fail(recorder, http.StatusInternalServerError,
+						"500 服务内部错误，请稍后重试",
+						"request-id："+requestID)
 				}
 			}
 			status := recorder.status
@@ -162,22 +156,19 @@ func (w *statusWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// writeJSON 是唯一的响应出口，保证所有响应都是 JSON。
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+// writeText 设置纯文本响应头并写出状态码，正文由调用方用 fmt.Fprintln 逐行输出。
+func writeText(w http.ResponseWriter, status int) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	encoder := json.NewEncoder(w)
-	encoder.SetEscapeHTML(false)
-	_ = encoder.Encode(payload)
 }
 
-func writeError(w http.ResponseWriter, status int, code, message string, extra map[string]any) {
-	body := map[string]any{"error": code, "message": message}
-	for key, value := range extra {
-		body[key] = value
+// fail 输出一段错误说明，首行自带状态码，方便终端里直接看懂。
+func fail(w http.ResponseWriter, status int, lines ...string) {
+	writeText(w, status)
+	for _, line := range lines {
+		fmt.Fprintln(w, line)
 	}
-	writeJSON(w, status, body)
 }
 
 func allowMethod(w http.ResponseWriter, r *http.Request, method string) bool {
@@ -185,9 +176,8 @@ func allowMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 		return true
 	}
 	w.Header().Set("Allow", method)
-	writeError(w, http.StatusMethodNotAllowed, "method_not_allowed",
-		fmt.Sprintf("该接口只支持 %s 方法", method),
-		map[string]any{"got": r.Method, "allow": method})
+	fail(w, http.StatusMethodNotAllowed,
+		fmt.Sprintf("405 该接口只支持 %s 方法，你用的是 %s", method, r.Method))
 	return false
 }
 
@@ -195,9 +185,9 @@ func requireJSON(w http.ResponseWriter, r *http.Request) bool {
 	contentType := r.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil || !strings.EqualFold(mediaType, "application/json") {
-		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type",
-			"请求体必须是 application/json",
-			map[string]any{"got": contentType, "want": "application/json"})
+		fail(w, http.StatusUnsupportedMediaType,
+			"415 请求体必须是 application/json",
+			"你发送的 Content-Type："+contentType)
 		return false
 	}
 	return true
@@ -208,26 +198,30 @@ func (s *Server) requireAccount(w http.ResponseWriter, r *http.Request) *Account
 	raw := strings.TrimSpace(r.Header.Get("Authorization"))
 	if raw == "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="zemu"`)
-		writeError(w, http.StatusUnauthorized, "unauthorized", "缺少 Authorization 请求头",
-			map[string]any{"hint": "格式：Authorization: Bearer <token>"})
+		fail(w, http.StatusUnauthorized,
+			"401 缺少 Authorization 请求头",
+			"格式：Authorization: Bearer <通行证>")
 		return nil
 	}
 	parts := strings.Fields(raw)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Authorization 格式不正确",
-			map[string]any{"hint": "格式：Authorization: Bearer <token>", "got": raw})
+		fail(w, http.StatusUnauthorized,
+			"401 Authorization 格式不正确",
+			"格式：Authorization: Bearer <通行证>",
+			"你发送的是："+raw)
 		return nil
 	}
 	claims, err := VerifyHS256(parts[1], s.secret, "zemu-auth")
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "令牌无效",
-			map[string]any{"detail": err.Error(), "hint": "请重新 POST /login 获取令牌"})
+		fail(w, http.StatusUnauthorized,
+			"401 通行证无效："+err.Error(),
+			"请重新 POST /login 获取通行证")
 		return nil
 	}
 	username, _ := claims["sub"].(string)
 	acc, ok := s.store.Account(username)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "令牌对应的账号不存在", nil)
+		fail(w, http.StatusUnauthorized, "401 通行证对应的账号不存在")
 		return nil
 	}
 	return &acc
@@ -235,17 +229,17 @@ func (s *Server) requireAccount(w http.ResponseWriter, r *http.Request) *Account
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
-		writeError(w, http.StatusNotFound, "not_found", "接口不存在",
-			map[string]any{"path": r.URL.Path, "hint": "从 GET /start 开始"})
+		fail(w, http.StatusNotFound,
+			"404 接口不存在："+r.URL.Path,
+			"提示：从 GET /start 开始")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"service": "择木而犀 · 员工自助系统",
-		"message": "请从 GET /start 开始，领取属于你的账号",
-		"format":  "所有响应均为 JSON",
-	})
+	writeText(w, http.StatusOK)
+	fmt.Fprintln(w, "择木而犀 · 员工自助系统")
+	fmt.Fprintln(w, "请从 GET /start 开始，领取属于你的账号")
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	writeText(w, http.StatusOK)
+	fmt.Fprintln(w, "ok")
 }

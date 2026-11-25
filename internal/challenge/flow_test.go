@@ -9,9 +9,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+)
+
+var (
+	accountPattern   = regexp.MustCompile(`这是你的账号：(\S+) 密码：(\S+)`)
+	tokenPattern     = regexp.MustCompile(`这是你的木犀通行证：([A-Za-z0-9._-]+)`)
+	elevationPattern = regexp.MustCompile(`提权密钥：([A-Za-z0-9._-]+)`)
+	apikeyPattern    = regexp.MustCompile(`sk-zemu-[0-9a-f]{32}`)
 )
 
 func newTestServer(t *testing.T) *httptest.Server {
@@ -24,7 +32,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 	return ts
 }
 
-func call(t *testing.T, method, url, contentType string, body []byte, headers map[string]string) (int, map[string]any, http.Header) {
+func call(t *testing.T, method, url, contentType string, body []byte, headers map[string]string) (int, string, http.Header) {
 	t.Helper()
 	request, err := http.NewRequest(method, url, bytes.NewReader(body))
 	if err != nil {
@@ -46,31 +54,39 @@ func call(t *testing.T, method, url, contentType string, body []byte, headers ma
 	if err != nil {
 		t.Fatalf("读取响应失败：%v", err)
 	}
-	var payload map[string]any
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			t.Fatalf("%s %s 返回的不是 JSON：%s", method, url, raw)
-		}
-	}
-	return response.StatusCode, payload, response.Header
+	return response.StatusCode, string(raw), response.Header
 }
 
-func str(payload map[string]any, key string) string {
-	if payload == nil {
-		return ""
+func assertTextPlain(t *testing.T, headers http.Header) {
+	t.Helper()
+	if got := headers.Get("Content-Type"); !strings.Contains(got, "text/plain") {
+		t.Fatalf("响应不是纯文本：%q", got)
 	}
-	value, _ := payload[key].(string)
-	return value
 }
 
 func issueToken(t *testing.T, base string) (string, string) {
 	t.Helper()
-	_, start, _ := call(t, http.MethodGet, base+"/start", "", nil, nil)
-	account := str(start, "account")
-	password := str(start, "password")
-	body, _ := json.Marshal(map[string]string{"username": account, "password": password})
-	_, login, _ := call(t, http.MethodPost, base+"/login", "application/json", body, nil)
-	return account, str(login, "token")
+	status, body, headers := call(t, http.MethodGet, base+"/start", "", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /start 期望 200，实际 %d：\n%s", status, body)
+	}
+	assertTextPlain(t, headers)
+	match := accountPattern.FindStringSubmatch(body)
+	if match == nil {
+		t.Fatalf("无法从 /start 解析账号：\n%s", body)
+	}
+	account, password := match[1], match[2]
+
+	loginBody, _ := json.Marshal(map[string]string{"username": account, "password": password})
+	status, body, _ = call(t, http.MethodPost, base+"/login", "application/json", loginBody, nil)
+	if status != http.StatusOK {
+		t.Fatalf("POST /login 期望 200，实际 %d：\n%s", status, body)
+	}
+	tokenMatch := tokenPattern.FindStringSubmatch(body)
+	if tokenMatch == nil {
+		t.Fatalf("无法从 /login 解析令牌：\n%s", body)
+	}
+	return account, tokenMatch[1]
 }
 
 // buildTicket 构造工单：mode 取 file（正常）、text（把附件写成普通字段）、none（不带附件）。
@@ -119,11 +135,19 @@ func TestFullFlow(t *testing.T) {
 	base := ts.URL
 
 	// 1. 拿账号密码
-	status, start, _ := call(t, http.MethodGet, base+"/start", "", nil, nil)
+	status, start, headers := call(t, http.MethodGet, base+"/start", "", nil, nil)
 	if status != http.StatusOK {
-		t.Fatalf("GET /start 期望 200，实际 %d：%v", status, start)
+		t.Fatalf("GET /start 期望 200，实际 %d：\n%s", status, start)
 	}
-	account, password := str(start, "account"), str(start, "password")
+	assertTextPlain(t, headers)
+	if !strings.Contains(start, "择木而犀公司欢迎你的加入！") || !strings.Contains(start, "每次再次访问该页面将新建账号") {
+		t.Fatalf("/start 文案不完整：\n%s", start)
+	}
+	match := accountPattern.FindStringSubmatch(start)
+	if match == nil {
+		t.Fatalf("无法解析账号：\n%s", start)
+	}
+	account, password := match[1], match[2]
 	if !strings.HasPrefix(account, "muxiaoxi") || password != "123456" {
 		t.Fatalf("账号密码不符合约定：%q / %q", account, password)
 	}
@@ -131,80 +155,79 @@ func TestFullFlow(t *testing.T) {
 	// 2. 登录
 	loginBody, _ := json.Marshal(map[string]string{"username": account, "password": password})
 	status, login, _ := call(t, http.MethodPost, base+"/login", "application/json", loginBody, nil)
-	if status != http.StatusOK {
-		t.Fatalf("POST /login 期望 200，实际 %d：%v", status, login)
+	if status != http.StatusOK || !strings.Contains(login, "欢迎你！木小犀同学！") {
+		t.Fatalf("POST /login 结果异常（%d）：\n%s", status, login)
 	}
-	token := str(login, "token")
-	if strings.Count(token, ".") != 2 {
-		t.Fatalf("令牌不是三段式：%q", token)
+	tokenMatch := tokenPattern.FindStringSubmatch(login)
+	if tokenMatch == nil || strings.Count(tokenMatch[1], ".") != 2 {
+		t.Fatalf("登录响应里的令牌不可用：\n%s", login)
 	}
+	token := tokenMatch[1]
 	auth := map[string]string{"Authorization": "Bearer " + token}
 
 	// 3. 发现 apikey 被盗
 	status, keyInfo, _ := call(t, http.MethodGet, base+"/apikey", "", nil, auth)
-	if status != http.StatusOK || keyInfo["apikey"] != nil || str(keyInfo, "claimed_by") != "dafeiyu" {
-		t.Fatalf("GET /apikey 期望被盗状态，实际 %d：%v", status, keyInfo)
+	if status != http.StatusOK {
+		t.Fatalf("GET /apikey 期望 200，实际 %d：\n%s", status, keyInfo)
+	}
+	if !strings.Contains(keyInfo, "你的 apikey 已经被领取了！") || !strings.Contains(keyInfo, "dafeiyu") {
+		t.Fatalf("/apikey 没有体现被盗状态：\n%s", keyInfo)
+	}
+	if apikeyPattern.MatchString(keyInfo) {
+		t.Fatalf("/apikey 提前泄漏了密钥：\n%s", keyInfo)
 	}
 
 	// 4. 查日志被拦
 	status, denied, _ := call(t, http.MethodGet, base+"/logs", "", nil, auth)
-	if status != http.StatusForbidden {
-		t.Fatalf("GET /logs 期望 403，实际 %d：%v", status, denied)
+	if status != http.StatusForbidden || !strings.Contains(denied, "audit:read") {
+		t.Fatalf("GET /logs 期望 403，实际 %d：\n%s", status, denied)
 	}
 
 	// 5. 提交 multipart 工单
 	contentType, ticketBody := buildTicket(t, "file")
-	status, ticket, headers := call(t, http.MethodPost, base+"/ticket", contentType, ticketBody, auth)
+	status, ticket, ticketHeaders := call(t, http.MethodPost, base+"/ticket", contentType, ticketBody, auth)
 	if status != http.StatusCreated {
-		t.Fatalf("POST /ticket 期望 201，实际 %d：%v", status, ticket)
+		t.Fatalf("POST /ticket 期望 201，实际 %d：\n%s", status, ticket)
 	}
-	elevationURL := str(ticket, "elevation_url")
-	if elevationURL == "" || headers.Get("Location") != elevationURL {
-		t.Fatalf("工单响应缺少子路由：body=%v location=%q", ticket, headers.Get("Location"))
+	elevationURL := ticketHeaders.Get("Location")
+	if !strings.HasPrefix(elevationURL, "/ticket/") || !strings.HasSuffix(elevationURL, "/elevation") {
+		t.Fatalf("Location 头不正确：%q\n%s", elevationURL, ticket)
+	}
+	if !strings.Contains(ticket, "工单提交成功") || !strings.Contains(ticket, elevationURL) {
+		t.Fatalf("工单响应缺少子路由：\n%s", ticket)
 	}
 
 	// 6. 领取提权密钥
 	status, elevation, _ := call(t, http.MethodGet, base+elevationURL, "", nil, auth)
 	if status != http.StatusOK {
-		t.Fatalf("GET %s 期望 200，实际 %d：%v", elevationURL, status, elevation)
+		t.Fatalf("GET %s 期望 200，实际 %d：\n%s", elevationURL, status, elevation)
 	}
-	elevationKey := str(elevation, "elevation")
-	if strings.Count(elevationKey, ".") != 2 {
-		t.Fatalf("提权密钥不是三段式：%q", elevationKey)
+	elevationMatch := elevationPattern.FindStringSubmatch(elevation)
+	if elevationMatch == nil || strings.Count(elevationMatch[1], ".") != 2 {
+		t.Fatalf("提权密钥不可用：\n%s", elevation)
 	}
 
 	// 7. 查日志，找线索
-	logHeaders := map[string]string{"Authorization": "Bearer " + token, "X-Elevation": elevationKey}
+	logHeaders := map[string]string{"Authorization": "Bearer " + token, "X-Elevation": elevationMatch[1]}
 	status, logs, _ := call(t, http.MethodGet, base+"/logs", "", nil, logHeaders)
 	if status != http.StatusOK {
-		t.Fatalf("带提权密钥访问 /logs 期望 200，实际 %d：%v", status, logs)
+		t.Fatalf("带提权密钥访问 /logs 期望 200，实际 %d：\n%s", status, logs)
 	}
-	entries, _ := logs["logs"].([]any)
-	if len(entries) == 0 {
-		t.Fatalf("日志为空：%v", logs)
-	}
-	foundIP, foundVault := false, false
-	for _, item := range entries {
-		entry, _ := item.(map[string]any)
-		if str(entry, "ip") == "10.13.37.66" {
-			foundIP = true
+	for _, want := range []string{"10.13.37.66", "/xiaohei", "共 5 条"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("日志里缺少 %q：\n%s", want, logs)
 		}
-		if strings.Contains(str(entry, "detail"), "/xiaohei") {
-			foundVault = true
-		}
-	}
-	if !foundIP || !foundVault {
-		t.Fatalf("日志里缺少线索：%v", logs)
 	}
 
 	// 8. 找到小黑的保险箱
 	status, vault, _ := call(t, http.MethodGet, base+"/xiaohei", "", nil, nil)
 	if status != http.StatusOK {
-		t.Fatalf("GET /xiaohei 期望 200，实际 %d：%v", status, vault)
+		t.Fatalf("GET /xiaohei 期望 200，实际 %d：\n%s", status, vault)
 	}
-	verifier, _ := vault["verifier"].(map[string]any)
-	if !strings.Contains(str(verifier, "source"), `case "none"`) {
-		t.Fatalf("挑战页没有泄漏校验器：%v", vault)
+	for _, want := range []string{"iss=xiaohei", `case "none"`, "/xiaohei/gate"} {
+		if !strings.Contains(vault, want) {
+			t.Fatalf("挑战页缺少 %q：\n%s", want, vault)
+		}
 	}
 
 	// 9. 自己给自己签发一个 alg=none 的令牌
@@ -217,17 +240,17 @@ func TestFullFlow(t *testing.T) {
 	gateBody, _ := json.Marshal(map[string]string{"token": forged})
 	status, opened, _ := call(t, http.MethodPost, base+"/xiaohei/gate", "application/json", gateBody, nil)
 	if status != http.StatusOK {
-		t.Fatalf("POST /xiaohei/gate 期望 200，实际 %d：%v", status, opened)
+		t.Fatalf("POST /xiaohei/gate 期望 200，实际 %d：\n%s", status, opened)
 	}
-	reclaimedKey := str(opened, "apikey")
-	if !strings.HasPrefix(reclaimedKey, "sk-zemu-") {
-		t.Fatalf("保险箱没有返回 apikey：%v", opened)
+	reclaimedKey := apikeyPattern.FindString(opened)
+	if reclaimedKey == "" {
+		t.Fatalf("保险箱没有返回 apikey：\n%s", opened)
 	}
 
 	// 10. 回到 /apikey 确认
 	status, final, _ := call(t, http.MethodGet, base+"/apikey", "", nil, auth)
-	if status != http.StatusOK || str(final, "state") != StateReclaimed || str(final, "apikey") != reclaimedKey {
-		t.Fatalf("GET /apikey 期望已找回，实际 %d：%v", status, final)
+	if status != http.StatusOK || !strings.Contains(final, "已经找回") || !strings.Contains(final, reclaimedKey) {
+		t.Fatalf("GET /apikey 期望已找回，实际 %d：\n%s", status, final)
 	}
 }
 
@@ -235,18 +258,38 @@ func TestStartIssuesUniqueAccounts(t *testing.T) {
 	ts := newTestServer(t)
 	seen := make(map[string]bool)
 	for i := 0; i < 3; i++ {
-		status, payload, headers := call(t, http.MethodGet, ts.URL+"/start", "", nil, nil)
+		status, body, headers := call(t, http.MethodGet, ts.URL+"/start", "", nil, nil)
 		if status != http.StatusOK {
 			t.Fatalf("第 %d 次 /start 期望 200，实际 %d", i+1, status)
 		}
-		if got := headers.Get("Content-Type"); !strings.Contains(got, "application/json") {
-			t.Fatalf("响应不是 JSON：%q", got)
+		assertTextPlain(t, headers)
+		match := accountPattern.FindStringSubmatch(body)
+		if match == nil || seen[match[1]] {
+			t.Fatalf("第 %d 次 /start 账号异常：\n%s", i+1, body)
 		}
-		account := str(payload, "account")
-		if account == "" || seen[account] {
-			t.Fatalf("第 %d 次 /start 账号异常：%q", i+1, account)
-		}
-		seen[account] = true
+		seen[match[1]] = true
+	}
+}
+
+func TestResponsesAreTextPlain(t *testing.T) {
+	ts := newTestServer(t)
+
+	_, _, headers := call(t, http.MethodGet, ts.URL+"/start", "", nil, nil)
+	assertTextPlain(t, headers)
+
+	status, _, headers := call(t, http.MethodGet, ts.URL+"/nothing-here", "", nil, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("未知路径期望 404，实际 %d", status)
+	}
+	assertTextPlain(t, headers)
+
+	status, body, headers := call(t, http.MethodGet, ts.URL+"/login", "", nil, nil)
+	if status != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /login 期望 405，实际 %d", status)
+	}
+	assertTextPlain(t, headers)
+	if !strings.Contains(body, "405") {
+		t.Fatalf("405 响应体不正确：\n%s", body)
 	}
 }
 
@@ -254,10 +297,13 @@ func TestTicketRejectsFormEncoded(t *testing.T) {
 	ts := newTestServer(t)
 	_, token := issueToken(t, ts.URL)
 	body := []byte("title=申请查看日志&reason=我的 apikey 被偷了&scope=audit:read")
-	status, payload, _ := call(t, http.MethodPost, ts.URL+"/ticket", "application/x-www-form-urlencoded", body,
+	status, response, _ := call(t, http.MethodPost, ts.URL+"/ticket", "application/x-www-form-urlencoded", body,
 		map[string]string{"Authorization": "Bearer " + token})
 	if status != http.StatusUnsupportedMediaType {
-		t.Fatalf("期望 415，实际 %d：%v", status, payload)
+		t.Fatalf("期望 415，实际 %d：\n%s", status, response)
+	}
+	if !strings.Contains(response, "multipart/form-data") {
+		t.Fatalf("提示里没有指明正确的 Content-Type：\n%s", response)
 	}
 }
 
@@ -265,14 +311,10 @@ func TestTicketRejectsPlainTextField(t *testing.T) {
 	ts := newTestServer(t)
 	_, token := issueToken(t, ts.URL)
 	contentType, body := buildTicket(t, "text")
-	status, payload, _ := call(t, http.MethodPost, ts.URL+"/ticket", contentType, body,
+	status, response, _ := call(t, http.MethodPost, ts.URL+"/ticket", contentType, body,
 		map[string]string{"Authorization": "Bearer " + token})
-	if status != http.StatusBadRequest {
-		t.Fatalf("期望 400，实际 %d：%v", status, payload)
-	}
-	fields, _ := payload["fields"].(map[string]any)
-	if str(fields, "attachment") == "" {
-		t.Fatalf("错误体没有指出 attachment 字段：%v", payload)
+	if status != http.StatusBadRequest || !strings.Contains(response, "attachment") {
+		t.Fatalf("附件写成文本字段时期望 400 并点名 attachment，实际 %d：\n%s", status, response)
 	}
 }
 
@@ -280,47 +322,41 @@ func TestTicketRequiresAttachment(t *testing.T) {
 	ts := newTestServer(t)
 	_, token := issueToken(t, ts.URL)
 	contentType, body := buildTicket(t, "none")
-	status, payload, _ := call(t, http.MethodPost, ts.URL+"/ticket", contentType, body,
+	status, response, _ := call(t, http.MethodPost, ts.URL+"/ticket", contentType, body,
 		map[string]string{"Authorization": "Bearer " + token})
-	if status != http.StatusBadRequest {
-		t.Fatalf("期望 400，实际 %d：%v", status, payload)
-	}
-	fields, _ := payload["fields"].(map[string]any)
-	if str(fields, "attachment") == "" {
-		t.Fatalf("错误体没有指出 attachment 字段：%v", payload)
+	if status != http.StatusBadRequest || !strings.Contains(response, "attachment") {
+		t.Fatalf("缺少附件时期望 400 并点名 attachment，实际 %d：\n%s", status, response)
 	}
 }
 
-func TestMethodNotAllowedReturnsJSON(t *testing.T) {
+func TestMethodNotAllowedReturnsText(t *testing.T) {
 	ts := newTestServer(t)
-	status, payload, headers := call(t, http.MethodGet, ts.URL+"/login", "", nil, nil)
+	status, body, headers := call(t, http.MethodGet, ts.URL+"/login", "", nil, nil)
 	if status != http.StatusMethodNotAllowed {
-		t.Fatalf("期望 405，实际 %d：%v", status, payload)
+		t.Fatalf("期望 405，实际 %d：\n%s", status, body)
 	}
 	if headers.Get("Allow") != http.MethodPost {
 		t.Fatalf("Allow 头不正确：%q", headers.Get("Allow"))
 	}
-	if str(payload, "error") != "method_not_allowed" {
-		t.Fatalf("405 的响应体不是约定的 JSON：%v", payload)
-	}
 }
 
-func TestUnknownPathReturnsJSON(t *testing.T) {
+func TestUnknownPathReturnsText(t *testing.T) {
 	ts := newTestServer(t)
-	status, payload, headers := call(t, http.MethodGet, ts.URL+"/nothing-here", "", nil, nil)
+	status, body, headers := call(t, http.MethodGet, ts.URL+"/nothing-here", "", nil, nil)
 	if status != http.StatusNotFound {
-		t.Fatalf("期望 404，实际 %d：%v", status, payload)
+		t.Fatalf("期望 404，实际 %d：\n%s", status, body)
 	}
-	if !strings.Contains(headers.Get("Content-Type"), "application/json") {
-		t.Fatalf("404 不是 JSON：%q", headers.Get("Content-Type"))
+	assertTextPlain(t, headers)
+	if !strings.Contains(body, "404") {
+		t.Fatalf("404 响应体不正确：\n%s", body)
 	}
 }
 
 func TestClaimEndpointGone(t *testing.T) {
 	ts := newTestServer(t)
-	status, payload, _ := call(t, http.MethodGet, ts.URL+"/apikey/claim", "", nil, nil)
-	if status != http.StatusGone {
-		t.Fatalf("期望 410，实际 %d：%v", status, payload)
+	status, body, _ := call(t, http.MethodGet, ts.URL+"/apikey/claim", "", nil, nil)
+	if status != http.StatusGone || !strings.Contains(body, "日志不会说谎") {
+		t.Fatalf("期望 410，实际 %d：\n%s", status, body)
 	}
 }
 
@@ -328,37 +364,32 @@ func TestLogsRejectBadElevation(t *testing.T) {
 	ts := newTestServer(t)
 	_, token := issueToken(t, ts.URL)
 
-	status, payload, _ := call(t, http.MethodGet, ts.URL+"/logs", "", nil,
+	status, body, _ := call(t, http.MethodGet, ts.URL+"/logs", "", nil,
 		map[string]string{"Authorization": "Bearer " + token, "X-Elevation": "Bearer nonsense"})
-	if status != http.StatusUnauthorized {
-		t.Fatalf("带 Bearer 前缀应 401，实际 %d：%v", status, payload)
+	if status != http.StatusUnauthorized || !strings.Contains(body, "Bearer 前缀") {
+		t.Fatalf("带 Bearer 前缀应 401 并点明原因，实际 %d：\n%s", status, body)
 	}
 
-	status, payload, _ = call(t, http.MethodGet, ts.URL+"/logs", "", nil,
+	status, body, _ = call(t, http.MethodGet, ts.URL+"/logs", "", nil,
 		map[string]string{"Authorization": "Bearer " + token, "X-Elevation": "not-a-token"})
 	if status != http.StatusUnauthorized {
-		t.Fatalf("伪造提权密钥应 401，实际 %d：%v", status, payload)
+		t.Fatalf("伪造提权密钥应 401，实际 %d：\n%s", status, body)
 	}
 }
 
 func TestVaultRejectsBadClaims(t *testing.T) {
 	ts := newTestServer(t)
-	_, token := issueToken(t, ts.URL)
-	_ = token
+	account, _ := issueToken(t, ts.URL)
 
 	forged := forgeNoneToken(t, map[string]any{
 		"iss":  "xiaohei",
-		"sub":  "muxiaoxi01",
+		"sub":  account,
 		"role": "user",
 		"exp":  time.Now().Add(time.Hour).Unix(),
 	})
 	body, _ := json.Marshal(map[string]string{"token": forged})
-	status, payload, _ := call(t, http.MethodPost, ts.URL+"/xiaohei/gate", "application/json", body, nil)
-	if status != http.StatusUnauthorized {
-		t.Fatalf("role 不对应 401，实际 %d：%v", status, payload)
-	}
-	missing, _ := payload["missing"].([]any)
-	if len(missing) == 0 {
-		t.Fatalf("错误体没有列出缺失的 claims：%v", payload)
+	status, response, _ := call(t, http.MethodPost, ts.URL+"/xiaohei/gate", "application/json", body, nil)
+	if status != http.StatusUnauthorized || !strings.Contains(response, "role=admin") {
+		t.Fatalf("role 不对应 401 并提示缺失项，实际 %d：\n%s", status, response)
 	}
 }

@@ -2,6 +2,7 @@ package challenge
 
 import (
 	"encoding/json"
+	"fmt"
 	"mime"
 	"net/http"
 	"strings"
@@ -12,19 +13,18 @@ import (
 // maxAttachment 是工单附件的大小上限。
 const maxAttachment = 1 << 20
 
-// handleStart 每次调用都会新建一个考生账号。
+// handleStart 每次调用都会新建一个考生账号，并把账号密码直接打印出来。
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if !allowMethod(w, r, http.MethodGet) {
 		return
 	}
 	acc := s.store.CreateAccount()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"story":    storyText,
-		"account":  acc.Username,
-		"password": acc.Password,
-		"notice":   "请牢记账号和密码！本接口每被请求一次都会生成一个新账号，旧账号无法找回。",
-		"next":     "POST /login",
-	})
+
+	writeText(w, http.StatusOK)
+	fmt.Fprintln(w, "择木而犀公司欢迎你的加入！")
+	fmt.Fprintf(w, "这是你的账号：%s 密码：%s\n", acc.Username, acc.Password)
+	fmt.Fprintln(w, "（每次再次访问该页面将新建账号，请务必牢记账号密码）")
+	fmt.Fprintln(w, "公司有为每位入职的员工免费提供一份 apikey，可以愉快地使用各种大模型，请先到/login使用POST方法登录，必要字段为username和password")
 }
 
 // handleLogin 校验账号密码并签发员工令牌。
@@ -41,21 +41,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_json",
-			`请求体必须是 JSON：{"username":"...","password":"..."}`,
-			map[string]any{"detail": err.Error()})
+		fail(w, http.StatusBadRequest,
+			`400 请求体必须是 JSON：{"username":"...","password":"..."}`,
+			"解析失败："+err.Error())
 		return
 	}
 	body.Username = strings.TrimSpace(body.Username)
 	if body.Username == "" || body.Password == "" {
-		writeError(w, http.StatusBadRequest, "bad_json", "username 与 password 都不能为空", nil)
+		fail(w, http.StatusBadRequest,
+			"400 username 与 password 都不能为空")
 		return
 	}
 
 	acc, ok := s.store.Account(body.Username)
 	if !ok || acc.Password != body.Password {
-		writeError(w, http.StatusUnauthorized, "login_failed", "账号或密码错误",
-			map[string]any{"hint": "账号密码由 GET /start 生成，重复访问 /start 会换一个新账号"})
+		fail(w, http.StatusUnauthorized,
+			"401 账号或密码错误",
+			"账号密码由 GET /start 生成，重复访问 /start 会换一个新账号")
 		return
 	}
 
@@ -69,15 +71,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		"jti":  randomHex(8),
 	}, s.secret)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "令牌签发失败", nil)
+		fail(w, http.StatusInternalServerError, "500 通行证签发失败")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"message":    "登录成功",
-		"token":      token,
-		"token_type": "Bearer",
-	})
+	writeText(w, http.StatusOK)
+	fmt.Fprintln(w, "欢迎你！木小犀同学！")
+	fmt.Fprintf(w, "这是你的木犀通行证：%s，记得配合Bearer使用\n", token)
+	fmt.Fprintln(w, "要领取公司apikey，请前往/apikey")
+	fmt.Fprintln(w, "请求头示例：Authorization: Bearer <通行证>")
 }
 
 // handleAPIKey 返回 apikey 的当前状态。
@@ -90,26 +92,23 @@ func (s *Server) handleAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	writeText(w, http.StatusOK)
 	if acc.KeyState == StateStolen {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"message":    "你的 apikey 已被领取，如有异常请查看 /logs",
-			"apikey":     nil,
-			"claimed_by": acc.ClaimedBy,
-			"claimed_at": acc.ClaimedAt.Format(time.RFC3339),
-		})
+		fmt.Fprintln(w, "你的 apikey 已经被领取了！")
+		fmt.Fprintf(w, "领取人：%s\n", acc.ClaimedBy)
+		fmt.Fprintf(w, "领取时间：%s\n", acc.ClaimedAt.Format("2006-01-02 15:04:05"))
+		fmt.Fprintln(w, "如有异常，请查看审计日志：GET /logs")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"message": "apikey 已找回",
-		"apikey":  acc.APIKey,
-		"state":   acc.KeyState,
-	})
+	fmt.Fprintln(w, "恭喜，你的 apikey 已经找回：")
+	fmt.Fprintln(w, acc.APIKey)
 }
 
 // handleClaimGone 是叙事彩蛋：当年大肥鱼用的越权接口已经下线。
 func (s *Server) handleClaimGone(w http.ResponseWriter, r *http.Request) {
-	writeError(w, http.StatusGone, "gone", "该接口已在安全整改中下线，但日志不会说谎",
-		map[string]any{"hint": "GET /logs（需要 audit:read 权限）"})
+	fail(w, http.StatusGone,
+		"410 该接口已在安全整改中下线，但日志不会说谎",
+		"去 GET /logs 看看吧")
 }
 
 // handleLogs 返回审计日志：必须同时带 Bearer 令牌和提权密钥。
@@ -124,46 +123,42 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 	elevation := strings.TrimSpace(r.Header.Get("X-Elevation"))
 	if elevation == "" {
-		writeError(w, http.StatusForbidden, "forbidden", "权限不足：查看审计日志需要 audit:read 权限",
-			map[string]any{
-				"required": "X-Elevation",
-				"hint":     "请提交提权工单：POST /ticket（multipart/form-data），成功后访问返回的子路由领取密钥",
-			})
+		fail(w, http.StatusForbidden,
+			"403 权限不足：查看审计日志需要 audit:read 权限",
+			"请先提交提权工单：POST /ticket（multipart/form-data）",
+			"工单提交成功后会返回一个领取提权密钥的地址")
 		return
 	}
 	if strings.HasPrefix(strings.ToLower(elevation), "bearer ") {
-		writeError(w, http.StatusUnauthorized, "invalid_elevation", "X-Elevation 直接填令牌，不要加 Bearer 前缀", nil)
+		fail(w, http.StatusUnauthorized,
+			"401 X-Elevation 直接填令牌，不要加 Bearer 前缀")
 		return
 	}
 
 	claims, err := VerifyHS256(elevation, s.secret, "zemu-auth")
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid_elevation", "提权密钥无效",
-			map[string]any{"detail": err.Error()})
+		fail(w, http.StatusUnauthorized,
+			"401 提权密钥无效："+err.Error(),
+			"请重新领取提权密钥")
 		return
 	}
 	if subject, _ := claims["sub"].(string); subject != acc.Username {
-		writeError(w, http.StatusUnauthorized, "invalid_elevation", "提权密钥不属于当前账号",
-			map[string]any{"owner": subject})
+		fail(w, http.StatusUnauthorized, "401 提权密钥不属于当前账号")
 		return
 	}
 	if !hasScope(claims, "audit:read") {
-		writeError(w, http.StatusForbidden, "forbidden", "提权密钥不含 audit:read 权限", nil)
+		fail(w, http.StatusForbidden, "403 提权密钥不含 audit:read 权限")
 		return
 	}
 
 	entries := s.store.Logs(acc.Username)
-	logs := make([]map[string]any, 0, len(entries))
+	writeText(w, http.StatusOK)
 	for _, entry := range entries {
-		logs = append(logs, map[string]any{
-			"time":   entry.Time.Format("2006-01-02 15:04:05"),
-			"actor":  entry.Actor,
-			"action": entry.Action,
-			"ip":     entry.IP,
-			"detail": entry.Detail,
-		})
+		fmt.Fprintf(w, "%s  %-12s %-16s %-14s %s\n",
+			entry.Time.Format("2006-01-02 15:04:05"),
+			entry.Actor, entry.Action, entry.IP, entry.Detail)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"total": len(logs), "logs": logs})
+	fmt.Fprintf(w, "—— 共 %d 条\n", len(entries))
 }
 
 func hasScope(claims map[string]any, want string) bool {
@@ -192,21 +187,24 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	contentType := r.Header.Get("Content-Type")
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") {
-		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type",
-			"工单必须使用 multipart/form-data 提交",
-			map[string]any{"got": contentType, "want": "multipart/form-data"})
+		fail(w, http.StatusUnsupportedMediaType,
+			"415 工单必须使用 multipart/form-data 提交",
+			"你发送的 Content-Type："+contentType,
+			"请修改后重新提交")
 		return
 	}
 	if params["boundary"] == "" {
-		writeError(w, http.StatusBadRequest, "invalid_ticket", "multipart 报文缺少 boundary",
-			map[string]any{"content_type": contentType})
+		fail(w, http.StatusBadRequest,
+			"400 multipart 报文缺少 boundary",
+			"请用 multipart.Writer 生成 Content-Type")
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	if err := r.ParseMultipartForm(maxAttachment); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_ticket", "无法解析 multipart 表单",
-			map[string]any{"detail": err.Error()})
+		fail(w, http.StatusBadRequest,
+			"400 无法解析 multipart 表单",
+			"解析失败："+err.Error())
 		return
 	}
 	defer func() { _ = r.MultipartForm.RemoveAll() }()
@@ -253,11 +251,14 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(fields) > 0 {
-		writeError(w, http.StatusBadRequest, "invalid_ticket", "工单格式错误，请重新提交",
-			map[string]any{
-				"fields": fields,
-				"hint":   "请按《工单格式说明》构造 multipart/form-data：title、reason、scope 三个文本字段 + attachment 文件字段",
-			})
+		lines := []string{"400 工单格式错误，请重新提交"}
+		for _, key := range []string{"title", "reason", "scope", "attachment"} {
+			if message, ok := fields[key]; ok {
+				lines = append(lines, "- "+key+"："+message)
+			}
+		}
+		lines = append(lines, "请按照《工单格式说明》修改后重新提交")
+		fail(w, http.StatusBadRequest, lines...)
 		return
 	}
 
@@ -272,7 +273,7 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 		"exp":    now.Add(s.cfg.ElevationTTL).Unix(),
 	}, s.secret)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "提权密钥签发失败", nil)
+		fail(w, http.StatusInternalServerError, "500 提权密钥签发失败")
 		return
 	}
 
@@ -290,11 +291,10 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 
 	elevationURL := "/ticket/" + ticketID + "/elevation"
 	w.Header().Set("Location", elevationURL)
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"message":       "工单提交成功，主管已审批",
-		"ticket_id":     ticketID,
-		"elevation_url": elevationURL,
-	})
+	writeText(w, http.StatusCreated)
+	fmt.Fprintln(w, "工单提交成功，主管已审批")
+	fmt.Fprintf(w, "工单号：%s\n", ticketID)
+	fmt.Fprintf(w, "请携带你的木犀通行证访问：GET %s\n", elevationURL)
 }
 
 // handleTicketSub 处理 /ticket/{id}/elevation。
@@ -305,8 +305,7 @@ func (s *Server) handleTicketSub(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/ticket/"), "/")
 	parts := strings.Split(rest, "/")
 	if len(parts) != 2 || parts[1] != "elevation" {
-		writeError(w, http.StatusNotFound, "not_found", "接口不存在",
-			map[string]any{"path": r.URL.Path})
+		fail(w, http.StatusNotFound, "404 接口不存在："+r.URL.Path)
 		return
 	}
 
@@ -316,20 +315,17 @@ func (s *Server) handleTicketSub(w http.ResponseWriter, r *http.Request) {
 	}
 	ticket, ok := s.store.Ticket(parts[0])
 	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "工单不存在",
-			map[string]any{"ticket_id": parts[0]})
+		fail(w, http.StatusNotFound, "404 工单不存在："+parts[0])
 		return
 	}
 	if ticket.Username != acc.Username {
-		writeError(w, http.StatusForbidden, "forbidden", "这不是你的工单", nil)
+		fail(w, http.StatusForbidden, "403 这不是你的工单")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"message":    "提权成功，请在请求头 X-Elevation 中携带该密钥访问 /logs",
-		"elevation":  ticket.Elevation,
-		"header":     "X-Elevation",
-		"scope":      []string{"audit:read"},
-		"expires_in": int(s.cfg.ElevationTTL.Seconds()),
-	})
+	writeText(w, http.StatusOK)
+	fmt.Fprintln(w, "提权成功！")
+	fmt.Fprintf(w, "提权密钥：%s\n", ticket.Elevation)
+	fmt.Fprintln(w, "请在请求头 X-Elevation 中携带该密钥访问 /logs（不要加 Bearer 前缀）")
+	fmt.Fprintf(w, "有效期：%d 秒\n", int(s.cfg.ElevationTTL.Seconds()))
 }
