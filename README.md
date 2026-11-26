@@ -2,7 +2,7 @@
 
 一道「HTTP 请求交互」练习的服务端实现：考生必须全程用 Go 程序发 HTTP 请求，把被偷走的 apikey 夺回来。
 
-服务端**故意**保留了 JWT `alg=none`、越权领取等漏洞，仅用于教学，请勿部署到公网。
+服务端**故意**保留了 JWT `alg=none`、HS256 密钥泄漏、越权领取等漏洞，仅用于教学，请勿部署到公网。
 
 ## 快速开始
 
@@ -43,10 +43,20 @@ go run ./cmd/server
 | 4 | `GET /logs` | Bearer | **403**，缺 `audit:read` | 403 vs 401 |
 | 5 | `POST /ticket` | Bearer + multipart | **201** + `Location` 子路由 | multipart/form-data、415/400 |
 | 6 | `GET /ticket/{id}/elevation` | Bearer | 200，提权密钥 | REST 子资源 |
-| 7 | `GET /logs` | Bearer + `X-Elevation` | 200，5 条日志 | 自定义头、审计日志 |
+| 7 | `GET /logs` | Bearer + `X-Elevation` | 200，6 条日志 | 自定义头、审计日志 |
 | 8 | `GET /xiaohei` | 无 | 200，挑战说明 + 校验器源码 | 信息泄漏 |
-| 9 | `POST /xiaohei/gate` | 无 | 200，`apikey` | **自己签发 alg=none 的 JWT** |
+| 9 | `POST /xiaohei/gate` | 无 | 200，`apikey` | **自己签发 JWT（alg=none / HS256）** |
 | 10 | `GET /apikey` | Bearer | 200，`已经找回` | 状态确认 |
+
+## 最后一关的两条路线
+
+`/xiaohei/gate` 接受两种令牌，考生任选其一：
+
+1. **alg=none（原设计）**：header 写 `{"alg":"none","typ":"JWT"}`，签名段留空，凑齐三段即可通过。
+2. **HS256**：`GET /logs` 的第 6 条日志里，大肥鱼把小黑校验器的密钥写了出来；用它做 HMAC-SHA256 签名即可。
+
+两条路线的 claims 校验完全一致：`iss=xiaohei`、`sub=<自己的账号>`、`role=admin`、`exp` 未过期。
+密钥默认随机生成，实际值总会出现在第 6 条日志里；也可以用 `-vault-secret` 固定。
 
 ## 接口一览
 
@@ -67,7 +77,7 @@ go run ./cmd/server
 ## 账号与数据
 
 - 每次 `GET /start` 都会新建一个账号：`muxiaoxi01`、`muxiaoxi02`……密码固定 `123456`
-- 账号创建时，apikey 就已经被 `dafeiyu` 领走，并生成该账号专属的 5 条审计日志
+- 账号创建时，apikey 就已经被 `dafeiyu` 领走，并生成该账号专属的 6 条审计日志
 - **刷新 `/start` 就会换人**，旧账号无法找回——响应里已明确提示
 - 所有状态放在进程内存中，用互斥锁保护，可支撑多人同时练习
 
@@ -77,7 +87,7 @@ go run ./cmd/server
 |---|---|---|
 | `-listen` | `127.0.0.1:8080` | 监听地址，多人访问用 `0.0.0.0:8080` |
 | `-secret` | 随机 | 员工令牌的 HS256 密钥，固定后重启仍可复用旧令牌 |
-| `-vault-secret` | 随机 | 小黑校验器的 HS256 密钥 |
+| `-vault-secret` | 随机 | 小黑校验器的 HS256 密钥，实际值会写进第 6 条审计日志 |
 | `-token-ttl` | `2h` | 员工令牌有效期 |
 | `-elevation-ttl` | `30m` | 提权密钥有效期 |
 | `-vault-path` | `/xiaohei` | 小黑保险箱路径 |
@@ -94,6 +104,7 @@ go test ./...
 - `TestTicketRejectsFormEncoded` / `TestTicketRejectsPlainTextField` / `TestTicketRequiresAttachment`：工单校验
 - `TestMethodNotAllowedReturnsText` / `TestUnknownPathReturnsText`：状态码与文本响应
 - `TestLogsRejectBadElevation` / `TestVaultRejectsBadClaims`：提权密钥与小黑的 claims 校验
+- `TestVaultAcceptsHS256` / `TestVaultRejectsHS256WithWrongSecret`：用日志泄漏的密钥签发的 HS256 令牌可以通过，错误密钥被拒
 
 > `internal/challenge/flow_test.go` 里含有完整解法，向考生分发代码前请删除该文件。
 

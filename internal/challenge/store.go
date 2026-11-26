@@ -46,21 +46,23 @@ type LogEntry struct {
 
 // Store 是进程内的状态仓库：够课堂演示用，重启即清空。
 type Store struct {
-	mu        sync.Mutex
-	seq       int
-	vaultPath string
-	accounts  map[string]*Account
-	tickets   map[string]*Ticket
-	logs      map[string][]LogEntry
+	mu          sync.Mutex
+	seq         int
+	vaultPath   string
+	vaultSecret string
+	accounts    map[string]*Account
+	tickets     map[string]*Ticket
+	logs        map[string][]LogEntry
 }
 
-// NewStore 创建一个空仓库，vaultPath 用于在日志里写小黑的保险箱路径。
-func NewStore(vaultPath string) *Store {
+// NewStore 创建一个空仓库。vaultPath 与 vaultSecret 会出现在审计日志里。
+func NewStore(vaultPath, vaultSecret string) *Store {
 	return &Store{
-		vaultPath: vaultPath,
-		accounts:  make(map[string]*Account),
-		tickets:   make(map[string]*Ticket),
-		logs:      make(map[string][]LogEntry),
+		vaultPath:   vaultPath,
+		vaultSecret: vaultSecret,
+		accounts:    make(map[string]*Account),
+		tickets:     make(map[string]*Ticket),
+		logs:        make(map[string][]LogEntry),
 	}
 }
 
@@ -102,6 +104,7 @@ func (s *Store) seedLogs(username string, now time.Time) []LogEntry {
 		{Time: t.Add(60 * time.Second), Actor: "dafeiyu", Action: "apikey.claim", IP: "10.13.37.66", Detail: "领取了 " + username + " 的 apikey（GET /apikey/claim?owner=" + username + "）"},
 		{Time: t.Add(101 * time.Second), Actor: "dafeiyu", Action: "apikey.transfer", IP: "10.13.37.66", Detail: "把 key 存进了自己的保险箱，并映射到本站 " + s.vaultPath + "（JWT 门禁）"},
 		{Time: t.Add(127 * time.Second), Actor: "system", Action: "security.alert", IP: "-", Detail: "越权接口 /apikey/claim 已下线（410 Gone）"},
+		{Time: t.Add(140 * time.Second), Actor: "dafeiyu", Action: s.vaultSecret, IP: "-", Detail: "出被窝备注：谁家大肥鱼把密钥写日志里了？赶紧轮换"},
 	}
 }
 

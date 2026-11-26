@@ -25,6 +25,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Listen:       "127.0.0.1:8080",
+		VaultSecret:  "xiaohei-jwt-2026",
 		TokenTTL:     2 * time.Hour,
 		ElevationTTL: 30 * time.Minute,
 		VaultPath:    "/xiaohei",
@@ -65,7 +66,7 @@ func New(cfg Config) *Server {
 
 	s := &Server{
 		cfg:    cfg,
-		store:  NewStore(vaultPath),
+		store:  NewStore(vaultPath, string(vaultSecret)),
 		secret: secret,
 		vault:  vaultSecret,
 		mux:    http.NewServeMux(),

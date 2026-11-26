@@ -124,8 +124,8 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	elevation := strings.TrimSpace(r.Header.Get("X-Elevation"))
 	if elevation == "" {
 		fail(w, http.StatusForbidden,
-			"403 权限不足：查看审计日志需要 audit:read 权限",
-			"请先提交提权工单：POST /ticket（multipart/form-data）",
+			"403 权限不足：刚入职员工无权查看日志，查看审计日志需要 audit:read 权限",
+			"如需查看，请先提交提权工单：POST /ticket（multipart/form-data）",
 			"提交工单的相关标准请参考《择木而犀员工手册——工单篇》",
 			"工单提交成功后会返回一个领取提权密钥的地址")
 		return

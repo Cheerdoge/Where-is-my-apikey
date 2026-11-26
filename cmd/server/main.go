@@ -19,7 +19,7 @@ func main() {
 	cfg := challenge.DefaultConfig()
 	flag.StringVar(&cfg.Listen, "listen", cfg.Listen, "监听地址，多人访问时用 0.0.0.0:8080")
 	flag.StringVar(&cfg.Secret, "secret", "", "员工令牌的 HS256 密钥，留空则每次启动随机生成")
-	flag.StringVar(&cfg.VaultSecret, "vault-secret", "", "小黑校验器的 HS256 密钥，留空则每次启动随机生成")
+	flag.StringVar(&cfg.VaultSecret, "vault-secret", "", "小黑校验器的 HS256 密钥，留空则随机生成；实际值会写进第 6 条审计日志")
 	flag.DurationVar(&cfg.TokenTTL, "token-ttl", cfg.TokenTTL, "员工令牌有效期")
 	flag.DurationVar(&cfg.ElevationTTL, "elevation-ttl", cfg.ElevationTTL, "提权密钥有效期")
 	flag.StringVar(&cfg.VaultPath, "vault-path", cfg.VaultPath, "小黑的保险箱路径")

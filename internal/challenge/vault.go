@@ -48,7 +48,7 @@ func (s *Server) handleVaultIndex(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, "我是小黑。想拿回你的 apikey？接受我的挑战，让我看看你对JWT的理解吧。")
 	fmt.Fprintf(w, "你需要自己签发一个 JWT，然后把你自己签发的 JWT POST 到 %s/gate，请求体是 JSON：{\"token\":\"<JWT>\"}\n", s.cfg.VaultPath)
 	fmt.Fprintln(w, "我要的 claims：iss=xiaohei、sub=<你的账号>、role=admin、exp=<未来的 Unix 时间戳>")
-	fmt.Fprintln(w, "我是个可爱又迷人的的反派角色，就让你看看我的校验器吧（vault/verify.go）：")
+	fmt.Fprintln(w, "我是个可爱又迷人的反派角色，就让你看看我的校验器吧（vault/verify.go）：")
 	fmt.Fprintln(w, "----------------------------------------")
 	for _, line := range strings.Split(vaultVerifierSource, "\n") {
 		fmt.Fprintln(w, line)

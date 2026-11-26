@@ -2,6 +2,8 @@ package challenge
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -15,9 +17,14 @@ import (
 	"time"
 )
 
+const (
+	testEmployeeSecret = "test-secret-for-employee-token"
+	testVaultSecret    = "test-secret-for-vault"
+)
+
 var (
 	accountPattern   = regexp.MustCompile(`这是你的账号：(\S+) 密码：(\S+)`)
-	tokenPattern     = regexp.MustCompile(`这是你的木犀通行证：([A-Za-z0-9._-]+)`)
+	tokenPattern     = regexp.MustCompile(`这是你的木犀通行证：(?:Bearer )?([A-Za-z0-9._-]+)`)
 	elevationPattern = regexp.MustCompile(`提权密钥：([A-Za-z0-9._-]+)`)
 	apikeyPattern    = regexp.MustCompile(`sk-zemu-[0-9a-f]{32}`)
 )
@@ -25,8 +32,8 @@ var (
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	cfg := DefaultConfig()
-	cfg.Secret = "test-secret-for-employee-token"
-	cfg.VaultSecret = "test-secret-for-vault"
+	cfg.Secret = testEmployeeSecret
+	cfg.VaultSecret = testVaultSecret
 	ts := httptest.NewServer(New(cfg).Handler())
 	t.Cleanup(ts.Close)
 	return ts
@@ -213,10 +220,13 @@ func TestFullFlow(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("带提权密钥访问 /logs 期望 200，实际 %d：\n%s", status, logs)
 	}
-	for _, want := range []string{"10.13.37.66", "/xiaohei", "共 5 条"} {
+	for _, want := range []string{"10.13.37.66", "/xiaohei", "共 6 条"} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("日志里缺少 %q：\n%s", want, logs)
 		}
+	}
+	if !strings.Contains(logs, testVaultSecret) {
+		t.Fatalf("第 6 条日志没有写出校验器密钥 %q：\n%s", testVaultSecret, logs)
 	}
 
 	// 8. 找到小黑的保险箱
@@ -391,5 +401,57 @@ func TestVaultRejectsBadClaims(t *testing.T) {
 	status, response, _ := call(t, http.MethodPost, ts.URL+"/xiaohei/gate", "application/json", body, nil)
 	if status != http.StatusUnauthorized || !strings.Contains(response, "role=admin") {
 		t.Fatalf("role 不对应 401 并提示缺失项，实际 %d：\n%s", status, response)
+	}
+}
+
+// signHS256Token 模拟考生用日志里泄漏的密钥，自己签一张 HS256 令牌。
+func signHS256Token(t *testing.T, claims map[string]any, secret string) string {
+	t.Helper()
+	headerJSON, err := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
+	if err != nil {
+		t.Fatalf("序列化 header 失败：%v", err)
+	}
+	payloadJSON, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("序列化 claims 失败：%v", err)
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." +
+		base64.RawURLEncoding.EncodeToString(payloadJSON)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(signingInput))
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func TestVaultAcceptsHS256(t *testing.T) {
+	ts := newTestServer(t)
+	account, _ := issueToken(t, ts.URL)
+
+	token := signHS256Token(t, map[string]any{
+		"iss":  "xiaohei",
+		"sub":  account,
+		"role": "admin",
+		"exp":  time.Now().Add(time.Hour).Unix(),
+	}, testVaultSecret)
+	body, _ := json.Marshal(map[string]string{"token": token})
+	status, response, _ := call(t, http.MethodPost, ts.URL+"/xiaohei/gate", "application/json", body, nil)
+	if status != http.StatusOK || apikeyPattern.FindString(response) == "" {
+		t.Fatalf("泄漏的密钥应能签出可用的 HS256 令牌，实际 %d：\n%s", status, response)
+	}
+}
+
+func TestVaultRejectsHS256WithWrongSecret(t *testing.T) {
+	ts := newTestServer(t)
+	account, _ := issueToken(t, ts.URL)
+
+	token := signHS256Token(t, map[string]any{
+		"iss":  "xiaohei",
+		"sub":  account,
+		"role": "admin",
+		"exp":  time.Now().Add(time.Hour).Unix(),
+	}, "not-the-real-secret")
+	body, _ := json.Marshal(map[string]string{"token": token})
+	status, response, _ := call(t, http.MethodPost, ts.URL+"/xiaohei/gate", "application/json", body, nil)
+	if status != http.StatusUnauthorized || !strings.Contains(response, "签名不对") {
+		t.Fatalf("错误密钥应 401，实际 %d：\n%s", status, response)
 	}
 }
